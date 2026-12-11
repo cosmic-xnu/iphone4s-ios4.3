@@ -1,0 +1,12 @@
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.venv/
+firmware/original/*
+!firmware/original/.gitkeep
+firmware/extracted/*
+!firmware/extracted/.gitkeep
+!firmware/extracted/DeviceTree.n94ap.img3
+firmware/modified/*.ipsw
+firmware/modified/*.ipsw.sha256
+firmware/modified/*.patch-report.json

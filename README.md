@@ -1,13 +1,17 @@
 # iphone4s-ios4.3
 
-An experimental **iOS 4.3 (8F191) port for the iPhone 4S**
+An IPSW builder to bring iOS 4.x to the iPhone 4S
 (`iPhone4,1`/`n94ap`), built from the iPad2,1 (Wi-Fi) IPSW — Apple
 shipped that IPSW containing an `n94` kernelcache, a genuine 4S kernel.
+
+---
 
 ## TODO
 
 * [ ]	Fix invalid iBSS.
 * [ ]	Fix iBEC.
+
+---
 
 Single-file Python script (`main.py` in the repo root, run it directly
 with `./main.py …`, or install it for the `iphone4s-ios4.3` command).

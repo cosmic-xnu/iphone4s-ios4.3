@@ -5,10 +5,9 @@ An experimental **iOS 4.3 (8F191) port for the iPhone 4S**
 shipped that IPSW containing an `n94` kernelcache, a genuine 4S kernel.
 
 ## TODO
-```
-- Fix invalid IBSS
-- Fix IBEC
-```
+
+* [ ]	Fix invalid iBSS.
+* [ ]	Fix iBEC.
 
 Single-file Python script (`main.py` in the repo root, run it directly
 with `./main.py …`, or install it for the `iphone4s-ios4.3` command).

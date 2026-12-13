@@ -149,7 +149,10 @@ def find_port_sources(ipad_arg: str | None, iphone_arg: str | None) -> tuple[Pat
 
 def build_port43(ipad_path: Path, donor_path: Path, output: Path,
                  min_system: int = PORT43_MIN_SYSTEM,
-                 devicetree_img3: Path | None = None) -> dict:
+                 devicetree_img3: Path | None = None,
+                 bootchain: str = "donor",
+                 restore_kernel: str = "target",
+                 restore_ramdisk: str = "target") -> dict:
     if output.resolve() in (ipad_path.resolve(), donor_path.resolve()):
         raise Error("Refusing to overwrite a source IPSW; choose another --out")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -171,8 +174,12 @@ def build_port43(ipad_path: Path, donor_path: Path, output: Path,
             "ProductVersion": PORT43_VERSION,
             "ProductBuildVersion": PORT43_BUILD,
             "KernelCachesByTarget": {"n94": {"Release": kernel_name}},
-            "RestoreRamDisks": {"Update": update_rd_name, "User": restore_rd_name},
-            "RamDisksByPlatform": {"s5l8940x": {"Update": update_rd_name, "User": restore_rd_name}},
+            "RestoreRamDisks": ({"Update": update_rd_name, "User": restore_rd_name}
+                                if restore_ramdisk == "target"
+                                else dict(donor_restore.get("RestoreRamDisks") or {})),
+            "RamDisksByPlatform": ({"s5l8940x": {"Update": update_rd_name, "User": restore_rd_name}}
+                                   if restore_ramdisk == "target"
+                                   else dict(donor_restore.get("RamDisksByPlatform") or {})),
             "SystemRestoreImages": {"User": rootfs_name},
             "MinimumSystemPartition": {rootfs_name: min_system},
         })
@@ -183,28 +190,74 @@ def build_port43(ipad_path: Path, donor_path: Path, output: Path,
         })
         overrides_ipad = {"OS": rootfs_name, "KernelCache": kernel_name,
                           "RestoreKernelCache": kernel_name}
+        # --restore-kernel donor: boot the 4.3 restore ramdisk with the 6.1.3
+        # donor kernel (which provably starts on this hardware); the installed
+        # OS kernel stays the 4.3 n94 one, renamed to avoid a zip name clash.
+        renamed_kernel = kernel_name + ".43"
+        donor_kernel_path = None
+        if restore_kernel == "donor":
+            for ident in donor_manifest.get("BuildIdentities") or []:
+                kp = ((ident.get("Manifest") or {}).get("KernelCache") or {}).get("Info", {}).get("Path")
+                if kp:
+                    donor_kernel_path = kp
+                    break
+            if not donor_kernel_path:
+                raise Error("Donor IPSW has no KernelCache component")
 
-        dt_override = devicetree_img3.read_bytes() if devicetree_img3 else None
+        # With --bootchain ipad the iPad's own DeviceTree is used (the restore
+        # ramdisk/kernel are the iPad's), so the tracked n94 DT is ignored.
+        dt_override = devicetree_img3.read_bytes() if devicetree_img3 and bootchain != "ipad" else None
         dt_path = ((donor_manifest["BuildIdentities"][0]["Manifest"]
                    .get("DeviceTree") or {}).get("Info") or {}).get("Path")
         # Stock digests for the grafted ramdisks, by filename (iPad manifest).
         ipad_manifest = plistlib.loads(zipad.read("BuildManifest.plist"))
         ipad_rd_digests = {}
+        ipad_comp_paths: dict[str, str] = {}
         for ipad_identity in ipad_manifest.get("BuildIdentities") or []:
-            rd = ((ipad_identity.get("Manifest") or {}).get("RestoreRamDisk") or {})
+            ipad_comps = ipad_identity.get("Manifest") or {}
+            for comp_name, comp_entry in ipad_comps.items():
+                cp = (comp_entry.get("Info") or {}).get("Path")
+                if cp:
+                    ipad_comp_paths.setdefault(comp_name, cp)
+            rd = (ipad_comps.get("RestoreRamDisk") or {})
             rd_path = ((rd.get("Info") or {}).get("Path"))
             if rd_path and rd.get("Digest") is not None:
                 ipad_rd_digests[Path(rd_path).name] = rd["Digest"]
 
-        def entry_bytes(comp: str, old_path: str, identity: dict) -> tuple[zipfile.ZipFile, str]:
+        # --bootchain ipad: the restore ramdisk is the iPad's, so boot it with
+        # the iPad's own restore kernel; the installed OS kernel stays n94.
+        k93_kernel = ipad_comp_paths.get("KernelCache") if bootchain == "ipad" else None
+        if k93_kernel:
+            overrides_ipad["RestoreKernelCache"] = k93_kernel
+
+        # --bootchain ipad: use the iPad2,1 4.3 iBEC/iBoot (4.3-era boot
+        # chain, which LIK's --433 iPad2 flow is built around) under the
+        # n94ap filenames the target bundle expects.  iBSS stays the 6.1.3
+        # donor's: it is skipped (iBEC preload) and powdersn0w's patchiBoot
+        # only understands the iOS 5/6 iBSS format ("invalid image" on the
+        # 4.3 one).
+        bootchain_ipad = {"iBEC", "iBoot", "DeviceTree", "RestoreDeviceTree"} \
+            if bootchain == "ipad" else set()
+
+        def entry_bytes(comp: str, old_path: str, identity: dict) -> tuple[zipfile.ZipFile, str, bool]:
+            """(source zip, source path, keep donor filename)."""
+            if restore_kernel == "donor" and comp == "RestoreKernelCache":
+                return zdonor, old_path, False
+            if restore_kernel == "donor" and comp == "KernelCache":
+                return zipad, kernel_name, False
             if comp in overrides_ipad:
-                return zipad, overrides_ipad[comp]
+                return zipad, overrides_ipad[comp], False
+            if comp in bootchain_ipad and comp in ipad_comp_paths:
+                return zipad, ipad_comp_paths[comp], True
             if comp == "RestoreRamDisk":
+                if restore_ramdisk == "donor":
+                    return zdonor, old_path, False
                 erase = (identity.get("Info") or {}).get("RestoreBehavior") == "Erase"
                 name = restore_rd_name if erase else update_rd_name
-                return zipad, name
-            return zdonor, old_path
+                return zipad, name, False
+            return zdonor, old_path, False
 
+        bootchain_replacements: dict[str, bytes] = {}
         for identity in new_manifest.get("BuildIdentities") or []:
             info = identity.setdefault("Info", {})
             info.update({"BuildNumber": PORT43_BUILD, "BuildTrain": PORT43_TRAIN,
@@ -214,11 +267,18 @@ def build_port43(ipad_path: Path, donor_path: Path, output: Path,
                 old_path = e_info.get("Path")
                 if not old_path:
                     continue
-                src_zip, src_path = entry_bytes(comp, old_path, identity)
-                e_info["Path"] = src_path
+                src_zip, src_path, keep_name = entry_bytes(comp, old_path, identity)
+                if restore_kernel == "donor" and comp == "KernelCache":
+                    e_info["Path"] = renamed_kernel
+                elif not keep_name:
+                    e_info["Path"] = src_path
+                elif comp in bootchain_ipad:
+                    bootchain_replacements[old_path] = src_zip.read(src_path)
                 if entry.get("Digest") is None:
                     continue  # OS / BasebandFirmware: stock has no digest
-                if comp in ("KernelCache", "RestoreKernelCache", "iBSS", "iBEC"):
+                if (comp in ("KernelCache", "RestoreKernelCache", "iBSS", "iBEC")
+                        and not (restore_kernel == "donor" and comp == "RestoreKernelCache")) or \
+                        (keep_name and comp == "iBoot"):
                     # SHA1(file), deliberately NOT the stock payload hash:
                     # stock digests for dfu components would hit the 6.1.3
                     # ticket (donor files are literal 6.1.3 copies), making
@@ -229,6 +289,10 @@ def build_port43(ipad_path: Path, donor_path: Path, output: Path,
                     # images then load directly.  The n94 kernelcache has no
                     # stock digest anywhere, so it uses SHA1(file) too.
                     entry["Digest"] = bytes.fromhex(_sha1_zip_entry(src_zip, src_path))
+                elif comp in ("DeviceTree", "RestoreDeviceTree") and keep_name:
+                    ipad_dt = ipad_comp_paths.get("DeviceTree")
+                    entry["Digest"] = bytes.fromhex(_sha1_zip_entry(src_zip, src_path)) \
+                        if not ipad_dt else bytes.fromhex(_sha1_zip_entry(src_zip, ipad_dt))
                 elif comp in ("DeviceTree", "RestoreDeviceTree") and dt_override is not None:
                     file_sha1 = hashlib.sha1(dt_override).hexdigest()
                     entry["Digest"] = bytes.fromhex(
@@ -244,13 +308,16 @@ def build_port43(ipad_path: Path, donor_path: Path, output: Path,
                         kernel_name: zipad.read(kernel_name)}
         if dt_override is not None and dt_path:
             replacements[dt_path] = dt_override
-        grafted = {rootfs_name, restore_rd_name, update_rd_name}
+        replacements.update(bootchain_replacements)
+        grafted = {rootfs_name} if restore_ramdisk == "donor" else {rootfs_name, restore_rd_name, update_rd_name}
         dropped = set()
         for value in (donor_restore.get("SystemRestoreImages") or {}).values():
             dropped.add(value)
         for value in (donor_restore.get("RestoreRamDisks") or {}).values():
             dropped.add(value)
         dropped -= grafted
+        if restore_ramdisk == "donor":
+            dropped -= set((donor_restore.get("RestoreRamDisks") or {}).values())
         # Donor entry order, minus its own rootfs/ramdisks; grafted 4.3
         # images appended.  Plain deflate, no ZIP64 (xpwn rejects v45).
         donor_order = zdonor.namelist()
@@ -274,16 +341,22 @@ def build_port43(ipad_path: Path, donor_path: Path, output: Path,
                     with zdonor.open(info) as src, zout.open(new, mode="w") as dst:
                         shutil.copyfileobj(src, dst, length=1024 * 1024)
                 written.add(info.filename)
-            for name in (rootfs_name, restore_rd_name, update_rd_name):
+            append_names = [rootfs_name, restore_rd_name, update_rd_name]
+            if restore_kernel == "donor":
+                append_names.append(renamed_kernel)
+            if bootchain == "ipad" and k93_kernel and k93_kernel not in written:
+                append_names.append(k93_kernel)
+            for name in append_names:
                 if name in written:
                     continue
-                src_info = zipad.getinfo(name)
+                src_name = kernel_name if (restore_kernel == "donor" and name == renamed_kernel) else name
+                src_info = zipad.getinfo(src_name)
                 new = zipfile.ZipInfo(name, date_time=src_info.date_time)
                 new.compress_type = zipfile.ZIP_DEFLATED
                 new.create_system = src_info.create_system
-                with zipad.open(name) as src, zout.open(new, mode="w") as dst:
+                with zipad.open(src_name) as src, zout.open(new, mode="w") as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
-    result = verify_port43(output, ipad_path, donor_path, devicetree_img3)
+    result = verify_port43(output, ipad_path, donor_path, devicetree_img3, bootchain)
     report = {
         "kind": "ios4.3-port",
         "ipad_source": str(ipad_path), "ipad_source_sha256": sha256_file(ipad_path),
@@ -291,6 +364,8 @@ def build_port43(ipad_path: Path, donor_path: Path, output: Path,
         "output": str(output), "output_sha256": sha256_file(output),
         "output_size": output.stat().st_size,
         "grafted_from_ipad2_4.3": sorted(grafted | {kernel_name}),
+        "bootchain": ("iPad2,1 4.3 iBSS/iBEC/iBoot under n94ap names" if bootchain == "ipad"
+                      else "6.1.3 donor n94 bootchain"),
         "donor_components_from_6.1.3": "bootchain (LLB/iBoot/iBEC/iBSS), logos/battery/"
                                        "recoverymode, baseband firmware entry"
                                        + ("" if devicetree_img3 else ", DeviceTree"),
@@ -313,7 +388,8 @@ def build_port43(ipad_path: Path, donor_path: Path, output: Path,
 
 def verify_port43(path: Path, ipad_path: Path | None = None,
                   donor_path: Path | None = None,
-                  devicetree_img3: Path | None = None) -> dict:
+                  devicetree_img3: Path | None = None,
+                  bootchain: str = "donor") -> dict:
     checks: list[tuple[str, bool, str]] = []
 
     def check(name: str, ok: bool, detail: str = ""):
@@ -362,7 +438,7 @@ def verify_port43(path: Path, ipad_path: Path | None = None,
                         p = (e.get("Info") or {}).get("Path")
                         if p and e.get("Digest") is not None:
                             expected[p] = e["Digest"]
-            if devicetree_img3:
+            if devicetree_img3 and bootchain != "ipad":
                 dt_bytes = devicetree_img3.read_bytes()
                 fh = hashlib.sha1(dt_bytes).hexdigest()
                 dt_digest = DT_9A334_DIGEST if fh == DT_9A334_FILE_SHA1 else fh
@@ -371,13 +447,26 @@ def verify_port43(path: Path, ipad_path: Path | None = None,
                         p = (((ident.get("Manifest") or {}).get(comp) or {}).get("Info") or {}).get("Path")
                         if p:
                             expected[p] = bytes.fromhex(dt_digest)
+            if bootchain == "ipad":
+                for ident in manifest.get("BuildIdentities") or []:
+                    for comp in ("DeviceTree", "RestoreDeviceTree"):
+                        pth = (((ident.get("Manifest") or {}).get(comp) or {}).get("Info") or {}).get("Path")
+                        if pth and pth in entries:
+                            expected[pth] = bytes.fromhex(_sha1_zip_entry(zf, pth))
             kernel_rel = ((restore.get("KernelCachesByTarget") or {}).get("n94") or {}).get("Release")
-            if kernel_rel:
-                expected[kernel_rel] = bytes.fromhex(_sha1_zip_entry(zf, kernel_rel)) \
-                    if kernel_rel in entries else b""
-            # iBSS/iBEC: SHA1(file) by design (personalization must miss the ticket)
+            if kernel_rel and kernel_rel in entries:
+                man_kernel_digest = next(
+                    (((e.get("Info") or {}).get("Path") == kernel_rel) and e.get("Digest"))
+                    for ident in manifest.get("BuildIdentities") or []
+                    for e in [((ident.get("Manifest") or {}).get("RestoreKernelCache") or {})]
+                    if ((e.get("Info") or {}).get("Path") == kernel_rel and e.get("Digest") is not None))
+                if expected.get(kernel_rel) is None or man_kernel_digest != expected[kernel_rel]:
+                    expected[kernel_rel] = bytes.fromhex(_sha1_zip_entry(zf, kernel_rel))
+            # iBSS/iBEC (and iBoot in the 4.3-bootchain variant): SHA1(file)
+            # by design (personalization must miss the ticket)
+            boot_comps = ("iBSS", "iBEC") + (("iBoot",) if bootchain == "ipad" else ())
             for ident in manifest.get("BuildIdentities") or []:
-                for comp in ("iBSS", "iBEC"):
+                for comp in boot_comps:
                     p = (((ident.get("Manifest") or {}).get(comp) or {}).get("Info") or {}).get("Path")
                     if p and p in entries:
                         expected[p] = bytes.fromhex(_sha1_zip_entry(zf, p))
@@ -400,14 +489,14 @@ def verify_port43(path: Path, ipad_path: Path | None = None,
                     kernel_ok = kernel_name in entries and \
                         _sha1_zip_entry(zf, kernel_name) == _sha1_zip_entry(zipad, kernel_name)
                 check("n94_kernelcache_is_ipad_bytes", kernel_ok)
-            if devicetree_img3:
+            if devicetree_img3 and bootchain != "ipad":
                 want = hashlib.sha1(devicetree_img3.read_bytes()).hexdigest()
                 check("devicetree_is_iOS5_bytes", all(
                     _sha1_zip_entry(zf, dt) == want
                     for identity in manifest.get("BuildIdentities") or []
                     for dt in [((identity.get("Manifest") or {}).get("DeviceTree") or {}).get("Info", {}).get("Path")]
                     if dt))
-            elif donor_path:
+            elif donor_path and bootchain != "ipad":
                 same = True
                 with zipfile.ZipFile(donor_path) as zdonor:
                     for identity in manifest.get("BuildIdentities") or []:
@@ -444,7 +533,7 @@ def cmd_port43(args) -> int:
     ipad_path, donor_path = find_port_sources(args.ipad_ipsw or args.ipsw,
                                               args.iphone_ipsw)
     output = Path(args.out) if args.out else Path("firmware/modified") / (
-        f"iPhone4,1_{PORT43_VERSION}_{PORT43_BUILD}_8GB_Restore.ipsw")
+        f"iPhone4,1_{PORT43_VERSION}_{PORT43_BUILD}_Restore.ipsw")
     dt_arg = args.devicetree_img3
     if not dt_arg and Path("firmware/extracted/DeviceTree.n94ap.img3").is_file():
         dt_arg = "firmware/extracted/DeviceTree.n94ap.img3"
@@ -455,7 +544,9 @@ def cmd_port43(args) -> int:
     if not dt_path.is_file():
         raise Error(f"DeviceTree Img3 not found: {dt_path}")
     report = build_port43(ipad_path, donor_path, output, args.min_system_partition,
-                          devicetree_img3=dt_path)
+                          devicetree_img3=dt_path, bootchain=args.bootchain,
+                          restore_kernel=args.restore_kernel,
+                          restore_ramdisk=args.restore_ramdisk)
     print(f"Created: {output}")
     print(f"SHA-256: {report['output_sha256']}")
     print(f"Verify:  {'OK' if report['verification']['ok'] else 'FAILED — see patch report'}")
@@ -471,8 +562,18 @@ def cmd_verify(args) -> int:
         try:
             ipad_path, donor_path = find_port_sources(None, None)
             dt_auto = Path("firmware/extracted/DeviceTree.n94ap.img3")
+            bootchain = "donor"
+            with zipfile.ZipFile(path) as zf, zipfile.ZipFile(ipad_path) as zipad:
+                ib_path = next((((i.get("Manifest") or {}).get("iBoot") or {}).get("Info") or {}).get("Path")
+                               for i in (plistlib.loads(zf.read("BuildManifest.plist")).get("BuildIdentities") or []))
+                ib_ipad = ((plistlib.loads(zipad.read("BuildManifest.plist")).get("BuildIdentities") or [{}])[0]
+                           .get("Manifest") or {}).get("iBoot") or {}
+                ib_ipad_path = (ib_ipad.get("Info") or {}).get("Path")
+                if ib_path and ib_ipad_path and \
+                        _sha1_zip_entry(zf, ib_path) == _sha1_zip_entry(zipad, ib_ipad_path):
+                    bootchain = "ipad"
             result = verify_port43(path, ipad_path, donor_path,
-                                   dt_auto if dt_auto.is_file() else None)
+                                   dt_auto if dt_auto.is_file() else None, bootchain)
         except Error:
             result = verify_port43(path)
     else:
@@ -505,6 +606,16 @@ def main(argv: list[str] | None = None) -> int:
                            help="iPhone4,1 6.1.3 donor IPSW (default: auto-discovered)")
             p.add_argument("--out", default=None)
             p.add_argument("--min-system-partition", type=int, default=PORT43_MIN_SYSTEM)
+            p.add_argument("--restore-ramdisk", choices=("target", "donor"), default="target",
+                           help="restore ramdisk: target (default; the 4.3 iPad one) or donor "
+                                "(the 6.1.3 one, a 6.1.3 restore engine installing the 4.3 rootfs)")
+            p.add_argument("--restore-kernel", choices=("target", "donor"), default="target",
+                           help="kernel used to boot the restore ramdisk: target (default; the 4.3 "
+                                "n94/iPad kernel) or donor (the 6.1.3 kernel, which starts on the 4S)")
+            p.add_argument("--bootchain", choices=("donor", "ipad"), default="donor",
+                           help="donor (default): 6.1.3 n94 LLB/iBoot/iBEC/iBSS; ipad: use the "
+                                "iPad2,1 4.3 iBSS/iBEC/iBoot under n94ap names (4.3-era bootchain "
+                                "for LIK's --433 iPad2 flow)")
             p.add_argument("--devicetree-img3", default=None,
                            help="iOS 5.x n94 DeviceTree.n94ap.img3 (default: "
                                 "firmware/extracted/DeviceTree.n94ap.img3, tracked in this repo; required)")
